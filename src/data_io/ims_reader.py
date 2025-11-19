@@ -49,25 +49,34 @@ def parse_timestamp_from_name(name: str) -> Optional[datetime]:
 
 def iter_ims_files(root: str | Path) -> Iterable[Path]:
     """
-    Yield all non-hidden files under `root` in sorted order.
+    Yield all candidate IMS data files under `root` in sorted order.
 
-    Parameters
-    ----------
-    root:
-        Directory containing IMS ASCII files (can include subfolders).
-
-    Yields
-    ------
-    Path objects pointing to each file.
+    We INCLUDE almost everything and only SKIP obvious non-data archives.
     """
     root = Path(root)
     if not root.exists():
         raise FileNotFoundError(f"IMS root directory does not exist: {root}")
 
-    # rglob("*") -> all files and dirs; filter to regular files, skip dotfiles
+    # Suffixes we definitely don't want to try to load with np.loadtxt
+    disallowed_suffixes = {
+        ".rar",
+        ".zip",
+        ".7z",
+        ".gz",
+        ".tar",
+        ".bz2",
+    }
+
     for path in sorted(root.rglob("*")):
-        if path.is_file() and not path.name.startswith("."):
-            yield path
+        if not path.is_file():
+            continue
+        name = path.name
+        if name.startswith("."):
+            # Skip hidden / dotfiles like .DS_Store, ._*
+            continue
+        if path.suffix.lower() in disallowed_suffixes:
+            continue
+        yield path
 
 
 def _load_single_file(
@@ -89,8 +98,17 @@ def _load_single_file(
         - n_samples: number of time samples (should be 20480)
         - signal: np.ndarray of shape (n_samples,)
     """
-    # Load whitespace-delimited ASCII data: shape (n_samples, n_channels)
-    data = np.loadtxt(path)
+    # Try to load whitespace-delimited ASCII data
+    try:
+        data = np.loadtxt(path)
+    except UnicodeDecodeError as e:
+        # Some weird/binary file slipped through; skip it
+        print(f"[ims_reader] Skipping non-text file (Unicode error): {path} -> {e}")
+        return pd.DataFrame()
+    except ValueError as e:
+        # Corrupted or unexpected format; skip it
+        print(f"[ims_reader] Skipping file (ValueError) {path} -> {e}")
+        return pd.DataFrame()
 
     # Ensure we always have shape (n_samples, n_channels)
     if data.ndim == 1:
@@ -166,6 +184,9 @@ def load_ims_dump(
             dataset_name=dataset_name,
             file_index=idx,
         )
+        if df_one.empty:
+            # file was skipped due to error
+            continue
         all_rows.append(df_one)
 
     if not all_rows:
